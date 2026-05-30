@@ -1,0 +1,1230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no"/>
+<meta name="theme-color" content="#0c0c0c"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="Workout"/>
+<title>Workout Log</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+<style>
+*,*::before,*::after{box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none}
+html{-webkit-text-size-adjust:100%;height:100%}
+body{margin:0;background:#0c0c0c;color:#efefef;font-family:'Courier New',monospace;-webkit-font-smoothing:antialiased;overscroll-behavior:none}
+#root{min-height:100dvh;display:flex;flex-direction:column}
+input,select,textarea{font-size:16px!important;font-family:'Courier New',monospace;-webkit-appearance:none;appearance:none}
+button{-webkit-appearance:none;touch-action:manipulation;cursor:pointer;font-family:'Courier New',monospace;border:none;padding:0;background:none;transition:opacity .1s,transform .12s;user-select:none}
+button:active{transform:scale(.96);opacity:.8}
+a{color:inherit;text-decoration:none}
+.scroll{overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-y:contain}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+@keyframes sheetUp{from{transform:translateY(100%)}to{transform:translateY(0)}}
+pre{background:#111;border:1px solid #1e1e1e;border-radius:6px;padding:12px;font-size:10px;overflow-x:auto;color:#888;line-height:1.6;margin:0;white-space:pre-wrap;word-break:break-all}
+</style>
+</head>
+<body>
+<div id="root"><div style="display:flex;align-items:center;justify-content:center;height:100dvh;color:#333;font-family:'Courier New',monospace;font-size:11px;letter-spacing:3px">LOADING...</div></div>
+<script type="text/babel" data-presets="react">
+const {useState,useEffect,useCallback}=React;
+
+// ─── Colours ──────────────────────────────────────────────────────────────────
+const C={bg:"#0c0c0c",s1:"#141414",s2:"#1a1a1a",b1:"#1e1e1e",b2:"#2a2a2a",
+  acc:"#d4ff00",accBg:"#192000",accDim:"#5a7000",
+  tx:"#efefef",mu:"#999",di:"#666",fa:"#444",gh:"#333",
+  ok:"#00e87a",err:"#ff4545",warn:"#ff9500"};
+
+// ─── Supabase ─────────────────────────────────────────────────────────────────
+// ↓ Fill these in once before deploying — users never see them
+const SUPABASE_URL = "https://owdkheyshosglzopyieb.supabase.co";
+const SUPABASE_KEY = "sb_publishable_r6qlpFQZPDyC8Q6q0Q6QQQ_eAmE9nMT";
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+// Auth helpers
+async function authSignUp(email,password){
+  const{data,error}=await sb.auth.signUp({email,password});
+  if(error)throw error;
+  return data;
+}
+async function authSignIn(email,password){
+  const{data,error}=await sb.auth.signInWithPassword({email,password});
+  if(error)throw error;
+  return data;
+}
+async function authSignOut(){await sb.auth.signOut();}
+
+async function dbSave(w){
+  const{error}=await sb.from("workouts").upsert(
+    {workout_key:`${w.date}-${w.day}`,...w},
+    {onConflict:"user_id,workout_key"}
+  );
+  if(error)throw error;
+}
+async function dbLoad(){
+  const{data,error}=await sb.from("workouts").select("*").order("date",{ascending:false});
+  if(error)throw error;
+  return(data||[]).map(r=>({...r,sessionName:r.session_name||r.sessionName,exercises:typeof r.exercises==="string"?JSON.parse(r.exercises):r.exercises}));
+}
+
+// Save/load profile via Supabase user metadata (syncs across devices)
+async function saveProfileRemote(p){
+  await sb.auth.updateUser({data:{profile:p}});
+}
+
+const localCache={
+  save(ws){try{localStorage.setItem("wl_cache",JSON.stringify(ws));}catch{}},
+  load(){try{return JSON.parse(localStorage.getItem("wl_cache")||"[]");}catch{return[];}}
+};
+
+// ─── Profile ──────────────────────────────────────────────────────────────────
+const DEFAULT_PROFILE={
+  goal:"aesthetics",        // aesthetics | strength | health | performance
+  gymType:"home",           // home | full
+  equipment:{barbell:true,dumbbells:true,bench:true,pullup:false,cables:false,machines:false},
+  barbellWeight:45,
+  plates:[45,25,10,5,2.5], // plate sizes owned (pairs assumed)
+  dbMin:5,dbMax:50,dbStep:5 // dumbbell range
+};
+function loadProfile(){
+  try{const p=JSON.parse(localStorage.getItem("wl_profile")||"null");return p||null;}catch{return null;}
+}
+function saveProfile(p){localStorage.setItem("wl_profile",JSON.stringify(p));}
+
+// ─── Schedule builder ─────────────────────────────────────────────────────────
+// Each exercise: {name, sets, reps, type, needs:[equipment…]}
+const ALL_EX={
+  // Upper push
+  "Barbell Bench Press":     {sets:3,reps:"8–10",type:"weighted",needs:["barbell","bench"]},
+  "Dumbbell Bench Press":    {sets:3,reps:"8–10",type:"weighted",needs:["dumbbells","bench"]},
+  "Push-Ups":                {sets:3,reps:"12–15",type:"bodyweight",needs:[]},
+  "Dumbbell Overhead Press": {sets:3,reps:"10–12",type:"weighted",needs:["dumbbells"]},
+  "Barbell Overhead Press":  {sets:3,reps:"8–10",type:"weighted",needs:["barbell"]},
+  "Dumbbell Incline Press":  {sets:3,reps:"10–12",type:"weighted",needs:["dumbbells","bench"]},
+  "Incline Push-Ups":        {sets:3,reps:"12–15",type:"bodyweight",needs:[]},
+  "Curl Bar Tricep Extension":{sets:3,reps:"12",type:"weighted",needs:["barbell"]},
+  "Overhead DB Tricep Ext":  {sets:3,reps:"12",type:"weighted",needs:["dumbbells"]},
+  "Lateral Raises":          {sets:3,reps:"15",type:"weighted",needs:["dumbbells"]},
+  // Upper pull
+  "Barbell Row":             {sets:3,reps:"8–10",type:"weighted",needs:["barbell"]},
+  "Single-Arm Dumbbell Row": {sets:3,reps:"10–12 each",type:"weighted",needs:["dumbbells"]},
+  "Inverted Row":            {sets:3,reps:"8–12",type:"bodyweight",needs:[]},
+  "Pull-Ups":                {sets:3,reps:"6–10",type:"bodyweight",needs:["pullup"]},
+  "Curl Bar Bicep Curls":    {sets:3,reps:"10–12",type:"weighted",needs:["barbell"]},
+  "Dumbbell Bicep Curls":    {sets:3,reps:"10–12",type:"weighted",needs:["dumbbells"]},
+  "Dumbbell Hammer Curls":   {sets:3,reps:"12",type:"weighted",needs:["dumbbells"]},
+  "Rear Delt Fly":           {sets:3,reps:"15",type:"weighted",needs:["dumbbells"]},
+  "Face Pulls":              {sets:3,reps:"15",type:"weighted",needs:["cables"]},
+  // Lower
+  "Barbell Back Squat":      {sets:3,reps:"8–10",type:"weighted",needs:["barbell"]},
+  "Goblet Squat":            {sets:3,reps:"10–12",type:"weighted",needs:["dumbbells"]},
+  "Bodyweight Squat":        {sets:3,reps:"15–20",type:"bodyweight",needs:[]},
+  "Romanian Deadlift":       {sets:3,reps:"10",type:"weighted",needs:["barbell"]},
+  "DB Romanian Deadlift":    {sets:3,reps:"10",type:"weighted",needs:["dumbbells"]},
+  "Barbell Deadlift":        {sets:3,reps:"5",type:"weighted",needs:["barbell"]},
+  "DB Deadlift":             {sets:3,reps:"8–10",type:"weighted",needs:["dumbbells"]},
+  "Dumbbell Lunges":         {sets:3,reps:"10 each",type:"weighted",needs:["dumbbells"]},
+  "Bodyweight Lunges":       {sets:3,reps:"12 each",type:"bodyweight",needs:[]},
+  "Dumbbell Step-Ups":       {sets:3,reps:"10 each",type:"weighted",needs:["dumbbells"]},
+  "Calf Raises":             {sets:3,reps:"15",type:"weighted",needs:["dumbbells"]},
+  "Bodyweight Calf Raises":  {sets:3,reps:"20",type:"bodyweight",needs:[]},
+  // Core
+  "Plank":                   {sets:3,reps:"40s",type:"timed",needs:[]},
+  "Dead Bug":                {sets:3,reps:"10 each side",type:"bodyweight",needs:[]},
+  "Russian Twist":           {sets:3,reps:"20",type:"bodyweight",needs:[]},
+  "Lying Leg Raises":        {sets:3,reps:"12",type:"bodyweight",needs:[]},
+  "Side Plank":              {sets:3,reps:"30s each",type:"timed",needs:[]},
+  "Ab Wheel / DB Rollout":   {sets:3,reps:"10",type:"bodyweight",needs:["dumbbells"]},
+  "Hollow Body Hold":        {sets:3,reps:"30s",type:"timed",needs:[]},
+  "Bird Dog":                {sets:3,reps:"12 each side",type:"bodyweight",needs:[]},
+};
+
+// Pick best exercise from a priority list based on available equipment
+function pick(profile,options){
+  const has=(e)=>profile.gymType==="full"||profile.equipment[e]||false;
+  return options.find(name=>ALL_EX[name].needs.every(n=>has(n)))||options[options.length-1];
+}
+function ex(name){return{name,...ALL_EX[name]};}
+
+function buildSchedule(profile){
+  const p=profile;
+  // Strength goal: lower reps on compounds
+  const strength=p.goal==="strength";
+
+  const bench   =pick(p,["Barbell Bench Press","Dumbbell Bench Press","Push-Ups"]);
+  const ohp     =pick(p,["Barbell Overhead Press","Dumbbell Overhead Press"]);
+  const incline =pick(p,["Dumbbell Incline Press","Incline Push-Ups"]);
+  const tricep  =pick(p,["Curl Bar Tricep Extension","Overhead DB Tricep Ext"]);
+  const row     =pick(p,["Barbell Row","Single-Arm Dumbbell Row","Inverted Row"]);
+  const pull    =pick(p,["Pull-Ups","Single-Arm Dumbbell Row","Inverted Row"]);
+  const bicep   =pick(p,["Curl Bar Bicep Curls","Dumbbell Bicep Curls"]);
+  const squat   =pick(p,["Barbell Back Squat","Goblet Squat","Bodyweight Squat"]);
+  const rdl     =pick(p,["Romanian Deadlift","DB Romanian Deadlift"]);
+  const dead    =pick(p,["Barbell Deadlift","DB Deadlift"]);
+  const lunge   =pick(p,["Dumbbell Lunges","Bodyweight Lunges"]);
+  const calf    =pick(p,["Calf Raises","Bodyweight Calf Raises"]);
+  const lateral =pick(p,["Lateral Raises"]);
+  const hammer  =pick(p,["Dumbbell Hammer Curls"]);
+  const rearDelt=pick(p,["Rear Delt Fly"]);
+  const stepup  =pick(p,["Dumbbell Step-Ups","Bodyweight Lunges"]);
+
+  // Adjust sets for goal
+  function s(name,overrideReps){
+    const base=ex(name);
+    if(overrideReps) base.reps=overrideReps;
+    if(strength&&base.type==="weighted"&&!["15","12","10"].includes(base.reps)){
+      base.sets=4;
+    }
+    return base;
+  }
+
+  return{
+    Monday:   {name:"Upper A — Push",exercises:[s(bench),s(ohp),s(incline),s(tricep),s(lateral)]},
+    Tuesday:  {name:"Lower A",exercises:[s(squat),s(rdl),s(lunge),s(calf),ex("Plank")]},
+    Wednesday:{name:"Rest",exercises:[]},
+    Thursday: {name:"Upper B — Pull",exercises:[s(row),s(pull),s(bicep),s(hammer),s(rearDelt)]},
+    Friday:   {name:"Lower B + Core",exercises:[s(dead),s(stepup),ex("Goblet Squat")||s(squat),ex("Dead Bug"),ex("Russian Twist"),ex("Lying Leg Raises")]},
+    Saturday: {name:"Rest",exercises:[]},
+    Sunday:   {name:"Core",exercises:[ex("Plank"),ex("Side Plank"),ex("Ab Wheel / DB Rollout"),ex("Hollow Body Hold"),ex("Bird Dog")]},
+  };
+}
+
+const DAYS=["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
+
+// ─── Weight helpers ───────────────────────────────────────────────────────────
+const BIG_LIFTS=["Barbell Bench Press","Barbell Back Squat","Romanian Deadlift","DB Romanian Deadlift","Barbell Row","Barbell Deadlift","DB Deadlift","Barbell Overhead Press"];
+
+function availableBarbellWeights(profile){
+  const bar=profile.barbellWeight||45;
+  const plates=profile.plates||[45,25,10,5,2.5];
+  const weights=new Set([bar]);
+  // Greedy: try each plate 0,1,2 pairs per side
+  function gen(idx,side){
+    weights.add(bar+side*2);
+    if(idx>=plates.length)return;
+    for(let n=1;n<=3;n++){gen(idx+1,side+plates[idx]*n);}
+    gen(idx+1,side);
+  }
+  gen(0,0);
+  return [...weights].sort((a,b)=>a-b);
+}
+
+function nearestWeight(target,profile,exName){
+  const isDumbbell=!BIG_LIFTS.includes(exName);
+  if(profile.gymType==="full"){
+    // Full gym: dumbbells in 5lb steps, barbells in 2.5lb steps
+    const step=isDumbbell?5:2.5;
+    return Math.round(target/step)*step;
+  }
+  if(isDumbbell){
+    const {dbMin=5,dbMax=50,dbStep=5}=profile;
+    const opts=[];for(let w=dbMin;w<=dbMax;w+=dbStep)opts.push(w);
+    return opts.reduce((p,c)=>Math.abs(c-target)<Math.abs(p-target)?c:p,opts[0]||target);
+  }
+  // Barbell
+  const available=availableBarbellWeights(profile);
+  if(!available.length)return target;
+  return available.reduce((p,c)=>Math.abs(c-target)<Math.abs(p-target)?c:p,available[0]);
+}
+
+// ─── Progressive overload (double progression) ────────────────────────────────
+function parseRepRange(s){
+  const c=s.replace(/\s*(each|side|per\s*side).*/i,"").trim();
+  if(c.includes("–")){const[a,b]=c.split("–").map(Number);return{min:a,max:b};}
+  const n=parseInt(c)||10;return{min:n,max:n};
+}
+function repCeiling(repStr){
+  const{min,max}=parseRepRange(repStr);
+  if(max<=5)return max+3;   // strength: add 3 reps before weight jump
+  if(max<=10)return 12;     // 8-10 → top out at 12
+  if(max<=12)return 14;     // 10-12 → top out at 14
+  return max+4;             // 15 → top out at 20
+}
+
+function getRec(exName,repStr,allWorkouts,profile){
+  const instances=allWorkouts
+    .map(w=>w.exercises?.find(e=>e.name===exName))
+    .filter(e=>e&&e.type==="weighted");
+  if(!instances.length)return null;
+  const last=instances[0];
+  const valid=last.sets.filter(s=>s.weight&&s.reps&&!isNaN(parseFloat(s.weight)));
+  if(!valid.length)return null;
+
+  const lastW=Math.round(valid.reduce((a,s)=>a+parseFloat(s.weight),0)/valid.length*2)/2;
+  const lastR=valid.reduce((a,s)=>a+parseFloat(s.reps),0)/valid.length;
+  const{min:baseMin}=parseRepRange(repStr);
+  const ceiling=repCeiling(repStr);
+  const rawInc=BIG_LIFTS.includes(exName)?5:2.5;
+
+  if(lastR>=ceiling){
+    // Hit the rep ceiling → add weight, reset reps
+    const newW=nearestWeight(lastW+rawInc,profile,exName);
+    return{suggestedWeight:newW,targetReps:baseMin,action:"weight_up",
+      badge:"WEIGHT UP ↑",
+      message:`Hit ${Math.round(lastR)} reps — great work! Increase weight and drop back to ${baseMin} reps.`};
+  }
+
+  // Still climbing reps — next target is current+2, capped at ceiling
+  const nextTarget=Math.min(Math.round(lastR)+2,ceiling);
+  const sameWeight=nearestWeight(lastW,profile,exName);
+  return{suggestedWeight:sameWeight,targetReps:nextTarget,action:"rep_up",
+    badge:"ADD REPS →",
+    message:`Aim for ${nextTarget} reps at ${sameWeight} lbs this session.`};
+}
+
+// ─── Streak ───────────────────────────────────────────────────────────────────
+function weekKey(dateStr){
+  const d=new Date(dateStr+"T12:00:00");
+  const day=d.getDay(),diff=d.getDate()-day+(day===0?-6:1);
+  const mon=new Date(d);mon.setDate(diff);
+  return mon.toISOString().split("T")[0];
+}
+function calcStreak(workouts){
+  if(!workouts.length)return 0;
+  const weeks=new Set(workouts.map(w=>weekKey(w.date)));
+  let streak=0,check=new Date();
+  for(let i=0;i<104;i++){
+    const k=weekKey(check.toISOString().split("T")[0]);
+    if(weeks.has(k)){streak++;check.setDate(check.getDate()-7);}
+    else if(i===0){check.setDate(check.getDate()-7);} // skip current (possibly partial) week
+    else break;
+  }
+  return streak;
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function todayName(){return["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"][new Date().getDay()];}
+function dateStr(){return new Date().toISOString().split("T")[0];}
+function initLog(schedule,day){
+  const d={};
+  schedule[day].exercises.forEach(ex=>{d[ex.name]=Array.from({length:ex.sets},()=>({weight:"",reps:""}));});
+  return d;
+}
+
+// ─── Shared styles ────────────────────────────────────────────────────────────
+const appWrap={minHeight:"100dvh",background:C.bg,color:C.tx,fontFamily:"'Courier New',monospace",maxWidth:480,margin:"0 auto",display:"flex",flexDirection:"column",paddingTop:"env(safe-area-inset-top)"};
+const hdr={display:"flex",alignItems:"center",gap:10,padding:"13px 16px",borderBottom:`1px solid ${C.b1}`,background:C.s1,flexShrink:0};
+const card={background:C.s1,border:`1px solid ${C.b1}`,borderRadius:8,padding:14};
+const inp={flex:1,background:C.bg,border:`1px solid ${C.b2}`,borderRadius:5,color:C.tx,padding:"9px 4px",fontFamily:"inherit",fontSize:16,textAlign:"center",outline:"none",minHeight:42};
+const pill=(bg,color)=>({background:bg,color,border:"none",borderRadius:5,padding:"9px 14px",fontFamily:"inherit",fontSize:12,letterSpacing:"0.12em",cursor:"pointer",minHeight:42,display:"inline-flex",alignItems:"center",justifyContent:"center"});
+const primaryBtn={...pill(C.acc,C.bg),width:"100%",fontSize:13,letterSpacing:"0.18em",minHeight:50,fontWeight:"bold"};
+const ghostBtn={...pill("transparent",C.mu),border:`1px solid ${C.b2}`};
+const backBtn={background:"none",border:"none",color:C.acc,fontSize:13,padding:"6px 0",minWidth:40,minHeight:40,display:"flex",alignItems:"center"};
+const sectionLbl={fontSize:9,letterSpacing:"0.35em",color:C.fa,textTransform:"uppercase"};
+
+// ─── Guide data (offline) ─────────────────────────────────────────────────────
+const GUIDE={
+  "Barbell Bench Press":{muscles:"Chest, shoulders, triceps",setup:"Lie flat, feet on floor. Grip bar just wider than shoulder-width.",movement:"Lower bar to mid-chest with elbows at 45–70°. Press back up without locking out.",tips:["Keep shoulder blades pinched together","Don't bounce off your chest","Slight natural arch in lower back is fine"]},
+  "Dumbbell Bench Press":{muscles:"Chest, shoulders, triceps",setup:"Lie on bench, dumbbells at chest level, palms forward.",movement:"Press both dumbbells up until arms extend, lower with control.",tips:["Elbows at 45–70° from torso — not flared out","Keep wrists stacked over elbows","Full stretch at the bottom"]},
+  "Push-Ups":{muscles:"Chest, shoulders, triceps, core",setup:"Hands just wider than shoulders, body in a straight line.",movement:"Lower chest to within an inch of the floor, press back up.",tips:["Don't let hips sag or pike up","Lock your core the whole time","Elevate feet to increase difficulty"]},
+  "Barbell Overhead Press":{muscles:"Shoulders, triceps, upper chest",setup:"Bar at shoulder height, grip slightly wider than shoulders.",movement:"Press bar straight overhead. Lower with control to shoulder height.",tips:["Brace core hard — don't hyperextend your back","Bar path is slightly behind your head at top","Drive your head forward through at the top"]},
+  "Dumbbell Overhead Press":{muscles:"Shoulders, triceps",setup:"Sit or stand, dumbbells at shoulder height, palms forward.",movement:"Press both dumbbells straight overhead. Lower with control.",tips:["Core stays tight","Keep elbows slightly forward — not straight out","Squeeze at the top"]},
+  "Dumbbell Incline Press":{muscles:"Upper chest, front shoulders",setup:"Bench at 30–45°. Dumbbells at chest level.",movement:"Press dumbbells up and slightly inward. Lower slowly.",tips:["Incline targets the upper chest","Same elbow angle rules as bench press","Control the lowering phase"]},
+  "Incline Push-Ups":{muscles:"Upper chest, shoulders, triceps",setup:"Hands on an elevated surface (bench, chair). Body straight.",movement:"Lower chest toward the surface, press back up.",tips:["Higher surface = easier","Keep core tight throughout","Add a pause at the bottom for more challenge"]},
+  "Curl Bar Tricep Extension":{muscles:"Triceps (long head)",setup:"Stand holding curl bar overhead with close overhand grip.",movement:"Keeping upper arms still, lower bar behind head. Extend back up.",tips:["Only forearms move","Elbows stay in — don't let them flare wide","Great stretch at the bottom"]},
+  "Overhead DB Tricep Ext":{muscles:"Triceps",setup:"Hold one dumbbell overhead with both hands.",movement:"Lower behind head by bending elbows. Press back up.",tips:["Upper arms stay vertical","Full stretch at the bottom","Keep core braced"]},
+  "Lateral Raises":{muscles:"Side deltoids",setup:"Stand with dumbbells at sides, palms in, slight elbow bend.",movement:"Raise arms out to shoulder height. Lower slowly.",tips:["Lead with elbows, not hands","No shrugging","Go lighter than you think — form over weight"]},
+  "Barbell Row":{muscles:"Lats, rhomboids, biceps",setup:"Hinge at hips ~45°, overhand grip, arms hanging.",movement:"Pull bar to your lower chest, elbows drive back. Lower controlled.",tips:["Back stays flat throughout","No jerking or momentum","Squeeze shoulder blades at the top"]},
+  "Single-Arm Dumbbell Row":{muscles:"Lats, rhomboids, biceps",setup:"One hand and knee on bench. Dumbbell hanging straight down.",movement:"Pull dumbbell toward hip, elbow drives back. Lower slowly.",tips:["Think 'elbow to hip' not 'hand up'","Torso stays still","Full stretch at the bottom every rep"]},
+  "Inverted Row":{muscles:"Lats, rhomboids, biceps",setup:"Lie under a sturdy bar at hip height. Grip the bar.",movement:"Pull chest to bar, squeeze at top. Lower slowly.",tips:["Straighten legs to make it harder","Feet on a bench for a bigger challenge","Keep your body in a straight line"]},
+  "Pull-Ups":{muscles:"Lats, biceps, rear delts",setup:"Hang from bar, overhand grip shoulder-width or wider.",movement:"Pull until chin clears bar. Lower fully — don't cut the range.",tips:["Dead hang at the bottom every rep","Engage lats before pulling","Chin-ups (underhand) are easier if needed"]},
+  "Curl Bar Bicep Curls":{muscles:"Biceps, brachialis",setup:"Stand with curl bar, underhand grip, arms extended.",movement:"Curl toward shoulders. Squeeze at top, lower slowly.",tips:["Upper arms pinned to sides","No swinging your back","Slow lowering builds just as much muscle"]},
+  "Dumbbell Bicep Curls":{muscles:"Biceps",setup:"Stand with dumbbells, palms forward.",movement:"Curl both up simultaneously or alternate. Lower controlled.",tips:["Keep elbows still at your sides","Full extension at the bottom","Twist palms up as you curl for more squeeze"]},
+  "Dumbbell Hammer Curls":{muscles:"Brachialis, brachioradialis",setup:"Dumbbells at sides, palms facing each other.",movement:"Curl with neutral grip. Lower slowly.",tips:["Elbows stay pinned","Adds arm thickness the regular curl misses","Can alternate arms"]},
+  "Rear Delt Fly":{muscles:"Rear deltoids, upper back",setup:"Hinge torso nearly parallel. Dumbbells hanging below, slight elbow bend.",movement:"Raise arms out like wings to shoulder height. Lower controlled.",tips:["Very light weight — rear delts are small","Focus on the squeeze, not the weight","Neck neutral — don't look up"]},
+  "Face Pulls":{muscles:"Rear deltoids, rotator cuff",setup:"Cable at face height, rope attachment, step back.",movement:"Pull rope to face, elbows flaring high. Return controlled.",tips:["Elbows stay above wrists throughout","Think 'thumbs to ears'","Great for shoulder health"]},
+  "Barbell Back Squat":{muscles:"Quads, glutes, hamstrings, core",setup:"Bar across upper traps. Feet shoulder-width, toes slightly out.",movement:"Hips back and down until thighs parallel. Drive through heels.",tips:["Chest stays up throughout","Knees track over toes — don't cave in","Big breath and brace before each rep"]},
+  "Goblet Squat":{muscles:"Quads, glutes, core",setup:"Dumbbell at chest, feet shoulder-width.",movement:"Squat down keeping weight at chest. Drive through heels.",tips:["Weight in front helps you sit deeper","Elbows inside knees at the bottom","Great movement for squat mechanics"]},
+  "Bodyweight Squat":{muscles:"Quads, glutes, hamstrings",setup:"Feet shoulder-width, arms forward for balance.",movement:"Sit back and down, thighs to parallel. Stand tall.",tips:["Weight in your heels","Don't let knees cave inward","Pause at the bottom to build mobility"]},
+  "Romanian Deadlift":{muscles:"Hamstrings, glutes, lower back",setup:"Stand with barbell at hips, slight knee bend.",movement:"Push hips back, bar slides down thighs. Drive hips forward to stand.",tips:["Hip hinge — not a squat","Keep bar close to your body","Back stays flat — never rounded"]},
+  "DB Romanian Deadlift":{muscles:"Hamstrings, glutes",setup:"Dumbbells in front of thighs, slight knee bend.",movement:"Hinge hips back, dumbbells lower to shins. Drive hips forward.",tips:["Feel the stretch in your hamstrings","Keep dumbbells close to legs","Control the lowering phase"]},
+  "Barbell Deadlift":{muscles:"Full posterior chain, core",setup:"Feet hip-width, bar over mid-foot. Grip just outside legs.",movement:"Push the floor away. Bar drags up shins. Stand tall. Hinge back to lower.",tips:["Never round your lower back","Brace hard before every rep","Most important lift — form first, always"]},
+  "DB Deadlift":{muscles:"Hamstrings, glutes, back",setup:"Dumbbells outside feet. Hinge and grip.",movement:"Stand up, keeping dumbbells close. Lower with control.",tips:["Keep chest up","Push through the floor","Keep the weights close to your legs"]},
+  "Dumbbell Lunges":{muscles:"Quads, glutes, hamstrings",setup:"Dumbbells at sides, feet together.",movement:"Step forward, lower back knee toward floor. Push back up, alternate.",tips:["Front knee tracks over second toe","Torso stays upright","Reverse lunges are gentler on knees"]},
+  "Bodyweight Lunges":{muscles:"Quads, glutes, hamstrings",setup:"Stand tall, hands at sides or on hips.",movement:"Step forward, lower back knee to floor. Alternate legs.",tips:["Big step forward for more glute involvement","Smaller step hits quads more","Don't let front knee go past your toes"]},
+  "Dumbbell Step-Ups":{muscles:"Quads, glutes",setup:"Face a bench or box, dumbbells at sides.",movement:"Step one foot up, drive through that heel to stand. Step down. Alternate.",tips:["Push through the front heel","Don't push off the back foot","Feel it in your glute — that's the goal"]},
+  "Calf Raises":{muscles:"Gastrocnemius, soleus",setup:"Dumbbells at sides, feet hip-width.",movement:"Rise onto balls of feet as high as possible. Lower for a full stretch.",tips:["Full range of motion beats fast reps","Squeeze hard at the top","Try single-leg once this gets easy"]},
+  "Bodyweight Calf Raises":{muscles:"Calves",setup:"Stand on the edge of a step if available.",movement:"Rise onto toes, lower heels below step. Repeat.",tips:["Slow controlled reps are better than bouncing","Single-leg version is much harder","Pause at the top"]},
+  "Plank":{muscles:"Core, shoulders, glutes",setup:"Forearms on floor, elbows under shoulders.",movement:"Hold a straight line from head to heels.",tips:["Squeeze glutes and abs hard","Don't let hips sag or pike up","Breathe steadily throughout"]},
+  "Dead Bug":{muscles:"Deep core",setup:"On back, arms up, knees at 90°. Lower back flat to floor.",movement:"Lower opposite arm/leg simultaneously without touching the floor. Alternate.",tips:["Lower back must stay flat — non-negotiable","Reduce range if your back lifts","Slow and deliberate is the whole point"]},
+  "Russian Twist":{muscles:"Obliques",setup:"Seated at 45°, knees bent, feet elevated.",movement:"Rotate torso side to side.",tips:["Rotation comes from the core not the arms","Keep chest up","Add a dumbbell or plate for more challenge"]},
+  "Lying Leg Raises":{muscles:"Lower abs",setup:"Flat on back, hands under glutes.",movement:"Raise legs to vertical. Lower slowly without resting.",tips:["Press lower back down throughout","Bend knees if lower back strains","Slower = harder"]},
+  "Side Plank":{muscles:"Obliques, glutes",setup:"On side, propped on forearm. Elbow under shoulder.",movement:"Lift hips. Hold a diagonal line.",tips:["Don't let hips sag","Breathe steadily","Raise top leg for more challenge"]},
+  "Ab Wheel / DB Rollout":{muscles:"Core, lats",setup:"Kneel, ab wheel or dumbbell in front.",movement:"Roll forward slowly, extending body. Roll back.",tips:["Small range at first — build up","If you feel it in your spine, reduce range","One of the hardest and best core exercises"]},
+  "Hollow Body Hold":{muscles:"Full core",setup:"On back, arms overhead, legs straight. Lower back pressed down.",movement:"Lift arms, shoulders, and legs a few inches. Hold.",tips:["Lower legs = harder","Even 10s of perfect form counts","Trains the core as a unit"]},
+  "Bird Dog":{muscles:"Core stability, glutes",setup:"On all fours, flat back.",movement:"Extend opposite arm and leg. Hold, return, switch.",tips:["Don't let hips rotate","Slow and controlled beats fast","Builds stability, not just strength"]},
+};
+
+
+// ─── AuthView ─────────────────────────────────────────────────────────────────
+function AuthView(){
+  const [mode,setMode]=useState("signin"); // "signin" | "signup"
+  const [email,setEmail]=useState("");
+  const [password,setPassword]=useState("");
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState("");
+  const [notice,setNotice]=useState("");
+
+  async function handleSubmit(){
+    if(!email.trim()||password.length<6){
+      setError(password.length<6?"Password must be at least 6 characters.":"Please enter your email.");
+      return;
+    }
+    setLoading(true);setError("");setNotice("");
+    try{
+      if(mode==="signup"){
+        const{session}=await authSignUp(email.trim(),password);
+        if(!session) setNotice("Check your email for a confirmation link, then sign in.");
+      } else {
+        await authSignIn(email.trim(),password);
+      }
+    }catch(e){
+      const msg=e.message||"";
+      if(msg.includes("Invalid login")) setError("Incorrect email or password.");
+      else if(msg.includes("already registered")) setError("Account exists — sign in instead.");
+      else setError(msg||"Something went wrong. Please try again.");
+    }finally{setLoading(false);}
+  }
+
+  return(
+    <div style={{...appWrap,justifyContent:"center",paddingTop:"env(safe-area-inset-top)"}}>
+      <div style={{padding:"0 24px",width:"100%",maxWidth:380,margin:"0 auto"}}>
+        <div style={{marginBottom:36,textAlign:"center"}}>
+          <div style={{fontSize:22,fontWeight:"bold",letterSpacing:"0.3em",color:C.acc,marginBottom:6}}>WORKOUT LOG</div>
+          <div style={{fontSize:12,color:C.di}}>{mode==="signup"?"Create your account":"Welcome back"}</div>
+        </div>
+
+        <div style={{marginBottom:10}}>
+          <div style={{...sectionLbl,marginBottom:6}}>EMAIL</div>
+          <input style={{...inp,textAlign:"left",padding:"11px 14px",width:"100%",borderRadius:6}}
+            type="email" inputMode="email" autoCapitalize="none" autoCorrect="off" spellCheck="false"
+            placeholder="your@email.com" value={email}
+            onChange={e=>setEmail(e.target.value)}/>
+        </div>
+        <div style={{marginBottom:20}}>
+          <div style={{...sectionLbl,marginBottom:6}}>PASSWORD</div>
+          <input style={{...inp,textAlign:"left",padding:"11px 14px",width:"100%",borderRadius:6}}
+            type="password" placeholder={mode==="signup"?"At least 6 characters":"••••••••"}
+            value={password}
+            onChange={e=>setPassword(e.target.value)}
+            onKeyDown={e=>e.key==="Enter"&&handleSubmit()}/>
+        </div>
+
+        {error&&<div style={{fontSize:12,color:C.err,marginBottom:14,lineHeight:1.5,textAlign:"center"}}>{error}</div>}
+        {notice&&<div style={{fontSize:12,color:C.ok,marginBottom:14,lineHeight:1.5,textAlign:"center"}}>{notice}</div>}
+
+        <button style={{...primaryBtn,marginBottom:14,opacity:loading?.65:1}} onClick={handleSubmit} disabled={loading}>
+          {loading?"PLEASE WAIT...":mode==="signup"?"CREATE ACCOUNT →":"SIGN IN →"}
+        </button>
+
+        <button onClick={()=>{setMode(m=>m==="signin"?"signup":"signin");setError("");setNotice("");}}
+          style={{...ghostBtn,width:"100%",fontSize:11,letterSpacing:"0.1em",minHeight:44}}>
+          {mode==="signin"?"No account yet? Create one":"Already have an account? Sign in"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ─── Onboarding ───────────────────────────────────────────────────────────────
+const GOALS=[
+  {id:"aesthetics",label:"Build Muscle",sub:"Look better, more defined",icon:"◈"},
+  {id:"strength",  label:"Get Stronger",sub:"Lift more, build power",  icon:"◆"},
+  {id:"health",    label:"Stay Healthy", sub:"Move well, feel great",   icon:"◇"},
+  {id:"performance",label:"Performance",sub:"Athletic & sport-ready",   icon:"◉"},
+];
+const SQL_CODE=`CREATE TABLE workouts (
+  id           uuid DEFAULT gen_random_uuid() PRIMARY KEY,
+  workout_key  text UNIQUE NOT NULL,
+  date         text NOT NULL,
+  day          text NOT NULL,
+  session_name text NOT NULL,
+  exercises    jsonb NOT NULL,
+  created_at   timestamptz DEFAULT now()
+);
+ALTER TABLE workouts ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "allow_all" ON workouts
+  FOR ALL USING (true) WITH CHECK (true);`;
+
+function Onboarding({onComplete}){
+  const [step,setStep]=useState(1); // 1=goal 2=gymType 3=equipment 4=plates 5=dumbbells 6=supabase
+  const [profile,setProfile]=useState({...DEFAULT_PROFILE});
+
+
+  function upd(k,v){setProfile(p=>({...p,[k]:v}));}
+  function updEq(k,v){setProfile(p=>({...p,equipment:{...p.equipment,[k]:v}}));}
+
+  const hasBarbell=profile.equipment.barbell;
+  const hasDumbbells=profile.equipment.dumbbells;
+
+  function nextFromEquipment(){
+    if(profile.gymType==="home"&&hasBarbell) setStep(4);
+    else if(profile.gymType==="home"&&hasDumbbells) setStep(5);
+    else complete();
+  }
+  function nextFromPlates(){
+    if(hasDumbbells) setStep(5); else complete();
+  }
+  function complete(){saveProfile(profile);onComplete(profile);}
+
+  const PLATE_SIZES=[45,35,25,10,5,2.5];
+  function togglePlate(size){
+    setProfile(p=>{
+      const has=p.plates.includes(size);
+      return{...p,plates:has?p.plates.filter(x=>x!==size):[...p.plates,size].sort((a,b)=>b-a)};
+    });
+  }
+
+  const EQ_ITEMS=[
+    {k:"barbell",l:"Barbell"},
+    {k:"dumbbells",l:"Dumbbells"},
+    {k:"bench",l:"Bench"},
+    {k:"pullup",l:"Pull-up Bar"},
+    {k:"cables",l:"Cable Machine"},
+    {k:"machines",l:"Machines / Rack"},
+  ];
+
+  return(
+    <div style={{...appWrap,overflowY:"auto"}}>
+      <div style={{padding:"28px 20px 40px"}}>
+        <div style={{fontSize:18,fontWeight:"bold",letterSpacing:"0.3em",color:C.acc,marginBottom:2}}>WORKOUT LOG</div>
+        <div style={{fontSize:11,color:C.di,marginBottom:28}}>
+          {step===1&&"What's your main goal?"}
+          {step===2&&"What type of gym do you have?"}
+          {step===3&&"What equipment do you have?"}
+          {step===4&&"What plates do you own?"}
+          {step===5&&"What dumbbells do you have?"}
+
+        </div>
+
+        {/* Step 1 — Goal */}
+        {step===1&&(
+          <div style={{display:"flex",flexDirection:"column",gap:10}}>
+            {GOALS.map(g=>(
+              <button key={g.id} onClick={()=>{upd("goal",g.id);setStep(2);}} style={{...card,display:"flex",alignItems:"center",gap:14,textAlign:"left",cursor:"pointer",border:`1px solid ${profile.goal===g.id?C.acc:C.b1}`,background:profile.goal===g.id?C.accBg:C.s1}}>
+                <div style={{fontSize:22,color:C.acc,width:32,textAlign:"center"}}>{g.icon}</div>
+                <div>
+                  <div style={{fontSize:14,fontWeight:"bold",letterSpacing:"0.06em"}}>{g.label}</div>
+                  <div style={{fontSize:11,color:C.di,marginTop:2}}>{g.sub}</div>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Step 2 — Gym type */}
+        {step===2&&(
+          <div style={{display:"flex",flexDirection:"column",gap:10}}>
+            {[["home","🏠","Home Gym","Garage, spare room, or limited kit"],["full","🏋","Full Gym","Commercial gym with all equipment"]].map(([id,icon,label,sub])=>(
+              <button key={id} onClick={()=>{upd("gymType",id);if(id==="full"){saveProfile({...profile,gymType:"full"});onComplete({...profile,gymType:"full"});}else setStep(3);}} style={{...card,display:"flex",alignItems:"center",gap:14,textAlign:"left",cursor:"pointer",border:`1px solid ${C.b1}`}}>
+                <div style={{fontSize:24,width:32,textAlign:"center"}}>{icon}</div>
+                <div>
+                  <div style={{fontSize:14,fontWeight:"bold",letterSpacing:"0.06em"}}>{label}</div>
+                  <div style={{fontSize:11,color:C.di,marginTop:2}}>{sub}</div>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Step 3 — Home equipment */}
+        {step===3&&(
+          <div>
+            <div style={{display:"flex",flexWrap:"wrap",gap:8,marginBottom:24}}>
+              {EQ_ITEMS.map(({k,l})=>{
+                const on=profile.equipment[k];
+                return(
+                  <button key={k} onClick={()=>updEq(k,!on)} style={{padding:"9px 14px",borderRadius:5,border:`1px solid ${on?C.acc:C.b2}`,background:on?C.accBg:"transparent",color:on?C.acc:C.mu,fontSize:12,letterSpacing:"0.08em",minHeight:40}}>
+                    {on?"✓ ":""}{l}
+                  </button>
+                );
+              })}
+            </div>
+            <button style={primaryBtn} onClick={nextFromEquipment}>CONTINUE →</button>
+          </div>
+        )}
+
+        {/* Step 4 — Plates */}
+        {step===4&&(
+          <div>
+            <div style={{fontSize:12,color:C.mu,marginBottom:16,lineHeight:1.5}}>Select the plate sizes you own (we'll assume you have at least 2 pairs of each):</div>
+            <div style={{display:"flex",flexWrap:"wrap",gap:8,marginBottom:16}}>
+              {PLATE_SIZES.map(sz=>{
+                const on=profile.plates.includes(sz);
+                return(
+                  <button key={sz} onClick={()=>togglePlate(sz)} style={{padding:"10px 16px",borderRadius:5,border:`1px solid ${on?C.acc:C.b2}`,background:on?C.accBg:"transparent",color:on?C.acc:C.mu,fontSize:13,fontWeight:on?"bold":"normal",minHeight:44}}>
+                    {on?"✓ ":""}{sz} lb
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{display:"flex",gap:10,marginBottom:24}}>
+              <div style={{flex:1}}>
+                <div style={{fontSize:9,letterSpacing:"0.3em",color:C.fa,marginBottom:6}}>BAR WEIGHT (LB)</div>
+                <input style={{...inp,textAlign:"left",padding:"9px 12px",width:"100%"}} type="number" inputMode="numeric" value={profile.barbellWeight} onChange={e=>upd("barbellWeight",Number(e.target.value)||45)} placeholder="45"/>
+              </div>
+            </div>
+            <button style={primaryBtn} onClick={nextFromPlates}>CONTINUE →</button>
+          </div>
+        )}
+
+        {/* Step 5 — Dumbbells */}
+        {step===5&&(
+          <div>
+            <div style={{fontSize:12,color:C.mu,marginBottom:16,lineHeight:1.5}}>What dumbbell weights do you have?</div>
+            <div style={{display:"flex",gap:10,marginBottom:10}}>
+              <div style={{flex:1}}>
+                <div style={{...sectionLbl,marginBottom:6}}>LIGHTEST (LB)</div>
+                <input style={{...inp,textAlign:"left",padding:"9px 12px",width:"100%"}} type="number" inputMode="numeric" value={profile.dbMin} onChange={e=>upd("dbMin",Number(e.target.value)||5)} placeholder="5"/>
+              </div>
+              <div style={{flex:1}}>
+                <div style={{...sectionLbl,marginBottom:6}}>HEAVIEST (LB)</div>
+                <input style={{...inp,textAlign:"left",padding:"9px 12px",width:"100%"}} type="number" inputMode="numeric" value={profile.dbMax} onChange={e=>upd("dbMax",Number(e.target.value)||50)} placeholder="50"/>
+              </div>
+            </div>
+            <div style={{marginBottom:24}}>
+              <div style={{...sectionLbl,marginBottom:8}}>INCREMENT</div>
+              <div style={{display:"flex",gap:8}}>
+                {[2.5,5,10].map(s=>(
+                  <button key={s} onClick={()=>upd("dbStep",s)} style={{flex:1,padding:"9px",borderRadius:5,border:`1px solid ${profile.dbStep===s?C.acc:C.b2}`,background:profile.dbStep===s?C.accBg:"transparent",color:profile.dbStep===s?C.acc:C.mu,fontSize:12,minHeight:40}}>
+                    {profile.dbStep===s?"✓ ":""}{s} lb
+                  </button>
+                ))}
+              </div>
+            </div>
+            <button style={primaryBtn} onClick={complete}>CONTINUE →</button>
+          </div>
+        )}
+
+      </div>
+    </div>
+  );
+}
+
+// ─── ExerciseModal ────────────────────────────────────────────────────────────
+function ExerciseModal({name,onClose}){
+  const [tab,setTab]=useState("guide");
+  const g=GUIDE[name]||{};
+  const ytUrl=`https://www.youtube.com/results?search_query=${encodeURIComponent(name+" exercise tutorial")}`;
+  return(
+    <div onClick={onClose} style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.82)",display:"flex",alignItems:"flex-end",zIndex:200,backdropFilter:"blur(4px)"}}>
+      <div onClick={e=>e.stopPropagation()} style={{background:C.s1,width:"100%",maxWidth:480,margin:"0 auto",borderRadius:"14px 14px 0 0",border:`1px solid ${C.b2}`,maxHeight:"86dvh",display:"flex",flexDirection:"column",animation:"sheetUp .38s cubic-bezier(.32,.72,0,1) both",paddingBottom:"env(safe-area-inset-bottom)"}}>
+        <div style={{width:32,height:3,background:C.b2,borderRadius:2,margin:"9px auto 0",flexShrink:0}}/>
+        <div style={{display:"flex",alignItems:"flex-start",padding:"12px 16px 10px",borderBottom:`1px solid ${C.b1}`,flexShrink:0}}>
+          <div style={{flex:1}}>
+            <div style={{fontSize:14,fontWeight:"bold",letterSpacing:"0.05em"}}>{name}</div>
+            {g.muscles&&<div style={{fontSize:10,color:C.acc,letterSpacing:"0.18em",marginTop:3}}>↯ {g.muscles}</div>}
+          </div>
+          <button onClick={onClose} style={{color:C.fa,fontSize:16,minWidth:40,minHeight:40,display:"flex",alignItems:"center",justifyContent:"flex-end"}}>✕</button>
+        </div>
+        <div style={{display:"flex",borderBottom:`1px solid ${C.b1}`,flexShrink:0}}>
+          {[["guide","≡ GUIDE"],["video","▶ VIDEO"]].map(([t,l])=>(
+            <button key={t} onClick={()=>setTab(t)} style={{flex:1,padding:"10px",background:"none",border:"none",borderBottom:`2px solid ${tab===t?C.acc:"transparent"}`,color:tab===t?C.acc:C.fa,fontFamily:"inherit",fontSize:10,letterSpacing:"0.25em",cursor:"pointer",minHeight:42,transition:"color .15s,border-color .15s"}}>{l}</button>
+          ))}
+        </div>
+        <div className="scroll" style={{flex:1,padding:"14px 16px 20px",overflowY:"auto"}}>
+          {tab==="guide"&&(
+            <>
+              {g.setup&&<GuideSec head="SETUP">{g.setup}</GuideSec>}
+              {g.movement&&<GuideSec head="MOVEMENT">{g.movement}</GuideSec>}
+              {g.tips?.length>0&&<div><div style={{...sectionLbl,marginBottom:8}}>KEY TIPS</div>{g.tips.map((t,i)=><div key={i} style={{display:"flex",gap:8,marginBottom:7,alignItems:"flex-start"}}><span style={{color:C.acc,fontSize:11,marginTop:1,flexShrink:0}}>▸</span><span style={{fontSize:12,color:"#bbb",lineHeight:1.55}}>{t}</span></div>)}</div>}
+            </>
+          )}
+          {tab==="video"&&(
+            <a href={ytUrl} target="_blank" rel="noreferrer" style={{display:"block"}}>
+              <div style={{background:C.s2,border:`1px solid ${C.b1}`,borderRadius:10,padding:"28px 16px",textAlign:"center"}}>
+                <div style={{width:56,height:56,borderRadius:"50%",background:C.acc,display:"flex",alignItems:"center",justifyContent:"center",margin:"0 auto 12px"}}>
+                  <div style={{width:0,height:0,borderTop:"10px solid transparent",borderBottom:"10px solid transparent",borderLeft:`19px solid ${C.bg}`,marginLeft:4}}/>
+                </div>
+                <div style={{fontSize:12,color:C.tx,letterSpacing:"0.12em",marginBottom:4}}>Watch on YouTube</div>
+                <div style={{fontSize:10,color:C.di}}>{name} form tutorial</div>
+                <div style={{marginTop:12,fontSize:9,color:C.fa,letterSpacing:"0.18em",padding:"5px 10px",border:`1px solid ${C.b1}`,borderRadius:4,display:"inline-block"}}>TAP TO OPEN ↗</div>
+              </div>
+            </a>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+function GuideSec({head,children}){return <div style={{marginBottom:16}}><div style={{...sectionLbl,marginBottom:7}}>{head}</div><p style={{margin:0,fontSize:12,color:"#ccc",lineHeight:1.6}}>{children}</p></div>;}
+
+// ─── HomeView ─────────────────────────────────────────────────────────────────
+function HomeView({schedule,allWorkouts,profile,onDay,onHistory,onProgress,onSettings,offline}){
+  const today=todayName();
+  const isRest=schedule[today].exercises.length===0;
+  const streak=calcStreak(allWorkouts);
+  const goalLabels={aesthetics:"Build Muscle",strength:"Get Stronger",health:"Stay Healthy",performance:"Performance"};
+
+  return(
+    <div style={appWrap}>
+      {/* Header */}
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"13px 16px",paddingTop:"max(13px,calc(13px + env(safe-area-inset-top)))",borderBottom:`1px solid ${C.b1}`,flexShrink:0}}>
+        <div style={{fontSize:17,fontWeight:"bold",letterSpacing:"0.3em",color:C.acc}}>WORKOUT</div>
+        <div style={{display:"flex",gap:8}}>
+          <button onClick={onHistory} style={{...ghostBtn,fontSize:10,letterSpacing:"0.12em",padding:"6px 12px",minHeight:34}}>HISTORY</button>
+          <button onClick={onProgress} style={{...ghostBtn,fontSize:10,letterSpacing:"0.12em",padding:"6px 12px",minHeight:34}}>PROGRESS</button>
+          <button onClick={onSettings} style={{...ghostBtn,fontSize:18,padding:"6px 10px",minHeight:34,letterSpacing:0}}>⚙</button>
+        </div>
+      </div>
+
+      {offline&&<div style={{background:"#1a1100",borderBottom:`1px solid #3a2800`,padding:"6px 16px",fontSize:10,color:C.warn,letterSpacing:"0.18em",textAlign:"center"}}>OFFLINE — CACHED DATA</div>}
+
+      {/* Today hero */}
+      <div style={{background:C.s1,padding:"16px",borderBottom:`1px solid ${C.b1}`,flexShrink:0}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
+          <div>
+            <div style={{fontSize:9,letterSpacing:"0.35em",color:C.acc,marginBottom:3}}>TODAY</div>
+            <div style={{fontSize:24,fontWeight:"bold",letterSpacing:"0.1em",lineHeight:1}}>{today.toUpperCase()}</div>
+            <div style={{fontSize:12,color:C.di,marginTop:4}}>{schedule[today].name}</div>
+          </div>
+          {/* Streak badge */}
+          <div style={{textAlign:"center",background:streak>0?C.accBg:C.s2,border:`1px solid ${streak>0?C.accDim:C.b2}`,borderRadius:8,padding:"8px 12px",minWidth:64}}>
+            <div style={{fontSize:20,fontWeight:"bold",color:streak>0?C.acc:C.di,letterSpacing:"0.05em"}}>{streak}</div>
+            <div style={{fontSize:8,letterSpacing:"0.25em",color:streak>0?C.accDim:C.fa,marginTop:1}}>{streak===1?"WEEK":"WEEKS"}</div>
+            <div style={{fontSize:8,letterSpacing:"0.2em",color:C.fa}}>STREAK</div>
+          </div>
+        </div>
+        <div style={{fontSize:10,color:C.fa,marginBottom:!isRest?10:0}}>
+          {goalLabels[profile.goal]} · {profile.gymType==="full"?"Full Gym":"Home Gym"}
+        </div>
+        {!isRest&&<button style={primaryBtn} onClick={()=>onDay(today)}>START TODAY'S WORKOUT →</button>}
+      </div>
+
+      {/* Schedule list */}
+      <div style={{padding:"12px 16px 6px",flexShrink:0,...sectionLbl}}>WEEKLY SCHEDULE</div>
+      <div className="scroll" style={{flex:1}}>
+        {DAYS.map(day=>{
+          const isR=schedule[day].exercises.length===0,isT=day===today;
+          const exCount=schedule[day].exercises.length;
+          return(
+            <div key={day} onClick={()=>!isR&&onDay(day)} style={{display:"flex",alignItems:"center",gap:12,padding:"12px 16px",borderBottom:`1px solid #111`,minHeight:50,background:isT?C.s1:"transparent",opacity:isR?.3:1,cursor:isR?"default":"pointer",...(isT?{borderLeft:`2px solid ${C.acc}`,paddingLeft:14}:{})}}>
+              <span style={{fontSize:10,letterSpacing:"0.15em",color:C.acc,minWidth:32,fontWeight:"bold"}}>{day.slice(0,3).toUpperCase()}</span>
+              <span style={{flex:1,fontSize:12}}>{schedule[day].name}</span>
+              {!isR&&<span style={{fontSize:9,color:C.fa,letterSpacing:"0.1em"}}>{exCount} ex</span>}
+              {!isR&&<span style={{color:C.gh,fontSize:13}}>›</span>}
+            </div>
+          );
+        })}
+        <div style={{height:"env(safe-area-inset-bottom,12px)"}}/>
+      </div>
+    </div>
+  );
+}
+
+// ─── LogView ──────────────────────────────────────────────────────────────────
+function LogView({day,schedule,logData,allWorkouts,profile,saved,saving,saveErr,onUpdate,onSave,onBack}){
+  const [modal,setModal]=useState(null);
+  const session=schedule[day];
+
+  function applyW(name,w){
+    const u={...logData};u[name]=u[name].map(s=>({...s,weight:String(w)}));onUpdate(u);
+  }
+  function updSet(name,i,f,v){
+    const u={...logData};u[name]=u[name].map((s,j)=>j===i?{...s,[f]:v}:s);onUpdate(u);
+  }
+
+  return(
+    <div style={appWrap}>
+      {modal&&<ExerciseModal name={modal} onClose={()=>setModal(null)}/>}
+      <div style={{...hdr,paddingTop:"max(13px,calc(13px + env(safe-area-inset-top)))"}}>
+        <button style={backBtn} onClick={onBack}>‹ BACK</button>
+        <div style={{flex:1}}>
+          <div style={{fontSize:14,fontWeight:"bold",letterSpacing:"0.1em"}}>{day.toUpperCase()}</div>
+          <div style={{fontSize:10,color:C.di}}>{session.name}</div>
+        </div>
+        <div style={{fontSize:10,color:C.gh}}>{dateStr()}</div>
+      </div>
+      <div className="scroll" style={{flex:1}}>
+        <div style={{padding:"10px 12px",display:"flex",flexDirection:"column",gap:10}}>
+          {session.exercises.map((ex,ei)=>{
+            const rec=ex.type==="weighted"?getRec(ex.name,ex.reps,allWorkouts,profile):null;
+            const sets=logData[ex.name]||[];
+            return(
+              <div key={ex.name} style={{...card,padding:12,animation:`fadeUp .35s ${ei*0.05}s ease both`}}>
+                {/* Exercise header */}
+                <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:3}}>
+                  <div style={{fontSize:13,fontWeight:"bold",flex:1,letterSpacing:"0.04em"}}>{ex.name}</div>
+                  <button onClick={()=>setModal(ex.name)} style={{background:"none",border:`1px solid ${C.b2}`,color:C.di,borderRadius:4,width:30,height:30,fontSize:13,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>?</button>
+                </div>
+                <div style={{fontSize:9,color:C.acc,letterSpacing:"0.2em",marginBottom:10}}>{ex.sets} SETS · TARGET {rec?`${rec.targetReps} REPS`:ex.reps.toUpperCase()}</div>
+
+                {/* Recommendation */}
+                {rec&&(
+                  <div style={{borderRadius:5,padding:"9px 10px",marginBottom:10,display:"flex",flexDirection:"column",gap:5,background:rec.action==="weight_up"?C.accBg:C.s2,border:`1px solid ${rec.action==="weight_up"?C.accDim:C.b2}`}}>
+                    <div style={{display:"flex",alignItems:"center",gap:8}}>
+                      <span style={{fontSize:8,letterSpacing:"0.18em",padding:"2px 7px",borderRadius:3,fontWeight:"bold",background:rec.action==="weight_up"?C.acc:C.b2,color:rec.action==="weight_up"?C.bg:C.mu}}>{rec.badge}</span>
+                      <span style={{fontSize:20,fontWeight:"bold"}}>{rec.suggestedWeight}</span>
+                      <span style={{fontSize:11,color:C.fa}}>lbs</span>
+                      <span style={{fontSize:11,color:C.di,marginLeft:"auto"}}>× {rec.targetReps} reps</span>
+                    </div>
+                    <div style={{fontSize:11,color:C.mu,lineHeight:1.4}}>{rec.message}</div>
+                    <button onClick={()=>applyW(ex.name,rec.suggestedWeight)} style={{padding:"6px 12px",background:"transparent",border:`1px solid ${C.acc}`,color:C.acc,borderRadius:3,fontFamily:"inherit",fontSize:10,letterSpacing:"0.18em",cursor:"pointer",alignSelf:"flex-start",minHeight:36}}>USE THIS →</button>
+                  </div>
+                )}
+
+                {/* Set inputs */}
+                <div style={{display:"flex",gap:6,paddingBottom:6,borderBottom:`1px solid ${C.b1}`,marginBottom:5}}>
+                  <span style={{fontSize:8,letterSpacing:"0.25em",color:C.gh,minWidth:18}}>#</span>
+                  {ex.type==="weighted"
+                    ?<><span style={{flex:1,fontSize:8,letterSpacing:"0.2em",color:C.gh,textAlign:"center"}}>LBS</span><span style={{flex:1,fontSize:8,letterSpacing:"0.2em",color:C.gh,textAlign:"center"}}>REPS</span></>
+                    :<span style={{flex:1,fontSize:8,letterSpacing:"0.2em",color:C.gh,textAlign:"center"}}>{ex.type==="timed"?"SECS":"REPS"}</span>}
+                </div>
+                {sets.map((s,i)=>(
+                  <div key={i} style={{display:"flex",alignItems:"center",gap:6,marginBottom:6}}>
+                    <span style={{fontSize:10,color:C.fa,minWidth:18,textAlign:"center"}}>{i+1}</span>
+                    {ex.type==="weighted"
+                      ?<><input style={inp} type="number" inputMode="decimal" placeholder="lbs" value={s.weight} onChange={e=>updSet(ex.name,i,"weight",e.target.value)}/><input style={inp} type="number" inputMode="numeric" placeholder="reps" value={s.reps} onChange={e=>updSet(ex.name,i,"reps",e.target.value)}/></>
+                      :<input style={inp} type="number" inputMode="numeric" placeholder="—" value={s.reps} onChange={e=>updSet(ex.name,i,"reps",e.target.value)}/>}
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+        <div style={{padding:"4px 12px 12px"}}>
+          {saveErr&&<div style={{fontSize:11,color:C.err,marginBottom:8,textAlign:"center"}}>{saveErr}</div>}
+          <button style={{...primaryBtn,background:saved?C.ok:C.acc,color:saved?"#0c0c0c":C.bg,opacity:saving?.7:1}} onClick={onSave} disabled={saving}>
+            {saving?"SAVING…":saved?"✓ SAVED":"SAVE WORKOUT"}
+          </button>
+        </div>
+        <div style={{height:"env(safe-area-inset-bottom,12px)"}}/>
+      </div>
+    </div>
+  );
+}
+
+// ─── HistoryView ──────────────────────────────────────────────────────────────
+function HistoryView({workouts,onBack}){
+  const [open,setOpen]=useState(null);
+  const streak=calcStreak(workouts);
+  return(
+    <div style={appWrap}>
+      <div style={{...hdr,paddingTop:"max(13px,calc(13px + env(safe-area-inset-top)))"}}>
+        <button style={backBtn} onClick={onBack}>‹ BACK</button>
+        <div style={{fontSize:14,fontWeight:"bold",letterSpacing:"0.15em",flex:1}}>HISTORY</div>
+        {streak>0&&<div style={{fontSize:10,color:C.acc,letterSpacing:"0.1em",border:`1px solid ${C.accDim}`,borderRadius:4,padding:"3px 8px"}}>🔥 {streak}W</div>}
+      </div>
+      <div className="scroll" style={{flex:1}}>
+        {workouts.length===0
+          ?<div style={{display:"flex",flexDirection:"column",alignItems:"center",padding:"50px 20px",gap:10}}>
+            <div style={{fontSize:32,color:C.gh}}>◎</div>
+            <div style={{fontSize:10,letterSpacing:"0.3em",color:C.fa}}>NO WORKOUTS YET</div>
+            <div style={{fontSize:11,color:C.gh,textAlign:"center",lineHeight:1.5}}>Log your first session to see history here.</div>
+          </div>
+          :<div style={{padding:"10px 12px",display:"flex",flexDirection:"column",gap:8}}>
+            {workouts.map((w,i)=>(
+              <div key={w.id||i} style={{...card,padding:12,cursor:"pointer",animation:`fadeUp .3s ${Math.min(i,5)*0.04}s ease both`}} onClick={()=>setOpen(open===i?null:i)}>
+                <div style={{display:"flex",alignItems:"center",gap:8,minHeight:24}}>
+                  <span style={{fontSize:10,color:C.acc,letterSpacing:"0.06em",minWidth:84}}>{w.date}</span>
+                  <span style={{flex:1,fontSize:12}}>{w.session_name||w.sessionName}</span>
+                  <span style={{fontSize:9,color:C.gh}}>{w.day?.slice(0,3).toUpperCase()}</span>
+                  <span style={{fontSize:10,color:C.fa,marginLeft:4}}>{open===i?"▴":"▾"}</span>
+                </div>
+                {open===i&&(
+                  <div style={{marginTop:10,paddingTop:10,borderTop:`1px solid ${C.b1}`}}>
+                    {w.exercises?.map(ex=>(
+                      <div key={ex.name} style={{marginBottom:10}}>
+                        <div style={{fontSize:11,fontWeight:"bold",color:"#bbb",marginBottom:3,letterSpacing:"0.04em"}}>{ex.name}</div>
+                        {ex.sets?.map((s,si)=>(
+                          <div key={si} style={{fontSize:11,color:C.fa,paddingLeft:8,marginBottom:2}}>
+                            Set {si+1}: {ex.type==="weighted"?`${s.weight||"—"} lbs × ${s.reps||"—"} reps`:ex.type==="timed"?`${s.reps||"—"}s`:`${s.reps||"—"} reps`}
+                          </div>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>}
+        <div style={{height:"env(safe-area-inset-bottom,12px)"}}/>
+      </div>
+    </div>
+  );
+}
+
+// ─── SettingsView ─────────────────────────────────────────────────────────────
+function SettingsView({profile,user,onBack,onSignOut,onResetProfile}){
+  const goalLabels={aesthetics:"Build Muscle",strength:"Get Stronger",health:"Stay Healthy",performance:"Performance"};
+  const gymLabel=profile.gymType==="full"?"Full Commercial Gym":"Home Gym";
+  return(
+    <div style={appWrap}>
+      <div style={{...hdr,paddingTop:"max(13px,calc(13px + env(safe-area-inset-top)))"}}>
+        <button style={backBtn} onClick={onBack}>‹ BACK</button>
+        <div style={{fontSize:14,fontWeight:"bold",letterSpacing:"0.15em",flex:1}}>SETTINGS</div>
+      </div>
+      <div className="scroll" style={{flex:1,padding:"16px 12px"}}>
+        <div style={{...sectionLbl,marginBottom:10}}>CURRENT SETUP</div>
+        <div style={{...card,marginBottom:20}}>
+          <Row label="Goal" value={goalLabels[profile.goal]||profile.goal}/>
+          <Row label="Gym" value={gymLabel}/>
+          {profile.gymType==="home"&&<Row label="Bar weight" value={`${profile.barbellWeight} lbs`}/>}
+          {profile.gymType==="home"&&<Row label="Plates (per side)" value={profile.plates.join(", ")+" lbs"}/>}
+          {profile.gymType==="home"&&<Row label="Dumbbells" value={`${profile.dbMin}–${profile.dbMax} lbs (every ${profile.dbStep} lbs)`} last/>}
+        </div>
+        <div style={{...sectionLbl,marginBottom:10}}>ACCOUNT</div>
+        <div style={{...card,marginBottom:20}}>
+          <Row label="Signed in as" value={user?.email||"—"} last/>
+          <div style={{marginTop:14}}>
+            <button onClick={onSignOut} style={{...pill(C.s2,C.mu),border:`1px solid ${C.b2}`,width:"100%",fontSize:11,letterSpacing:"0.15em",minHeight:42}}>SIGN OUT</button>
+          </div>
+        </div>
+        <div style={{...sectionLbl,marginBottom:10}}>RESET</div>
+        <div style={{...card,marginBottom:12}}>
+          <div style={{fontSize:11,color:C.mu,marginBottom:12,lineHeight:1.5}}>Reset your goal and equipment settings. Your workout history stays safe in the cloud.</div>
+          <button onClick={onResetProfile} style={{...pill(C.s2,C.err),border:`1px solid #3a1010`,width:"100%",fontSize:11,letterSpacing:"0.15em",minHeight:42}}>RESET PROFILE SETTINGS</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+function Row({label,value,last}){
+  return(
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",paddingBottom:last?0:10,marginBottom:last?0:10,borderBottom:last?"none":`1px solid ${C.b1}`}}>
+      <span style={{fontSize:11,color:C.di}}>{label}</span>
+      <span style={{fontSize:11,color:C.tx}}>{value}</span>
+    </div>
+  );
+}
+
+
+// ─── Progress helpers ─────────────────────────────────────────────────────────
+function StatBox({label,value,accent,sub}){
+  return(
+    <div style={{flex:1,background:accent?C.accBg:C.s1,border:`1px solid ${accent?C.accDim:C.b1}`,borderRadius:7,padding:"10px 12px"}}>
+      <div style={{fontSize:8,letterSpacing:"0.25em",color:accent?C.accDim:C.fa,marginBottom:4,textTransform:"uppercase"}}>{label}</div>
+      <div style={{fontSize:20,fontWeight:"bold",color:accent?C.acc:C.tx,lineHeight:1}}>{value}</div>
+      {sub&&<div style={{fontSize:9,color:C.di,marginTop:3}}>{sub}</div>}
+    </div>
+  );
+}
+function Empty({text}){
+  return <div style={{...card,padding:36,textAlign:"center",color:C.fa,fontSize:10,letterSpacing:"0.22em"}}>{text}</div>;
+}
+
+const CHART_OPTS={
+  responsive:true,maintainAspectRatio:false,
+  plugins:{legend:{display:false},tooltip:{backgroundColor:"#1a1a1a",borderColor:"#2a2a2a",borderWidth:1,titleColor:"#d4ff00",bodyColor:"#efefef",padding:10}},
+  scales:{
+    x:{grid:{color:"#161616"},ticks:{color:"#555",font:{family:"Courier New",size:9},maxTicksLimit:8}},
+    y:{grid:{color:"#161616"},ticks:{color:"#555",font:{family:"Courier New",size:9}}},
+  }
+};
+
+function ProgressView({allWorkouts,onBack}){
+  const [tab,setTab]=useState("exercises");
+  const [selEx,setSelEx]=useState("");
+  const exChart=useRef(null);  const exInst=useRef(null);
+  const volChart=useRef(null); const volInst=useRef(null);
+  const frqChart=useRef(null); const frqInst=useRef(null);
+
+  // All weighted exercises seen in history
+  const allExNames=React.useMemo(()=>[...new Set(
+    allWorkouts.flatMap(w=>(w.exercises||[]).filter(e=>e.type==="weighted").map(e=>e.name))
+  )].sort(),[allWorkouts]);
+
+  useEffect(()=>{if(allExNames.length&&!selEx)setSelEx(allExNames[0]);},[allExNames]);
+
+  // Per-exercise history
+  const exHistory=React.useMemo(()=>allWorkouts
+    .filter(w=>w.exercises?.some(e=>e.name===selEx))
+    .map(w=>{
+      const ex=w.exercises.find(e=>e.name===selEx);
+      const v=(ex?.sets||[]).filter(s=>s.weight&&!isNaN(parseFloat(s.weight))&&s.reps&&!isNaN(parseFloat(s.reps)));
+      if(!v.length)return null;
+      const maxW=Math.max(...v.map(s=>parseFloat(s.weight)));
+      const avgR=v.reduce((a,s)=>a+parseFloat(s.reps),0)/v.length;
+      const vol=v.reduce((a,s)=>a+parseFloat(s.weight)*parseFloat(s.reps),0);
+      return{date:w.date,maxW,avgR,vol};
+    }).filter(Boolean).sort((a,b)=>a.date.localeCompare(b.date))
+  ,[allWorkouts,selEx]);
+
+  // Volume per session (last 20)
+  const volData=React.useMemo(()=>allWorkouts
+    .map(w=>{
+      const v=(w.exercises||[]).reduce((t,ex)=>{
+        if(ex.type!=="weighted")return t;
+        return t+(ex.sets||[]).reduce((a,s)=>{
+          const wt=parseFloat(s.weight),r=parseFloat(s.reps);
+          return a+(isNaN(wt)||isNaN(r)?0:wt*r);
+        },0);
+      },0);
+      return{date:w.date,vol:Math.round(v),label:w.session_name||w.sessionName||w.day};
+    }).filter(d=>d.vol>0).sort((a,b)=>a.date.localeCompare(b.date)).slice(-20)
+  ,[allWorkouts]);
+
+  // Weekly frequency (last 12 weeks)
+  const freqData=React.useMemo(()=>{
+    const m={};
+    allWorkouts.forEach(w=>{const k=weekKey(w.date);m[k]=(m[k]||0)+1;});
+    return Object.entries(m).sort(([a],[b])=>a.localeCompare(b)).slice(-12);
+  },[allWorkouts]);
+
+  // Personal records
+  const prs=React.useMemo(()=>{
+    const p={};
+    allWorkouts.forEach(w=>(w.exercises||[]).forEach(ex=>{
+      if(ex.type!=="weighted")return;
+      const v=(ex.sets||[]).filter(s=>s.weight&&!isNaN(parseFloat(s.weight)));
+      if(!v.length)return;
+      const mw=Math.max(...v.map(s=>parseFloat(s.weight)));
+      if(!p[ex.name]||mw>p[ex.name].weight) p[ex.name]={weight:mw,date:w.date};
+    }));
+    return p;
+  },[allWorkouts]);
+
+  const streak=calcStreak(allWorkouts);
+  const totalVol=volData.reduce((a,d)=>a+d.vol,0);
+
+  // ── Chart renders ────────────────────────────────────────────────────────────
+  function makeChart(ref,instRef,type,labels,datasets,opts={}){
+    if(instRef.current){instRef.current.destroy();instRef.current=null;}
+    if(!ref.current)return;
+    instRef.current=new Chart(ref.current,{type,data:{labels,datasets},options:{...CHART_OPTS,...opts}});
+  }
+
+  useEffect(()=>{
+    if(tab!=="exercises"||!exChart.current||exHistory.length<1)return;
+    makeChart(exChart,exInst,"line",
+      exHistory.map(d=>d.date.slice(5)),
+      [{label:"Max weight",data:exHistory.map(d=>d.maxW),borderColor:"#d4ff00",backgroundColor:"rgba(212,255,0,0.07)",pointBackgroundColor:"#d4ff00",pointRadius:4,tension:.35,fill:true}]
+    );
+    return()=>{if(exInst.current){exInst.current.destroy();exInst.current=null;}};
+  },[tab,selEx,exHistory.length]);
+
+  useEffect(()=>{
+    if(tab!=="volume"||!volChart.current||!volData.length)return;
+    makeChart(volChart,volInst,"bar",
+      volData.map(d=>d.date.slice(5)),
+      [{label:"Volume",data:volData.map(d=>d.vol),backgroundColor:"rgba(212,255,0,0.25)",borderColor:"#d4ff00",borderWidth:1,borderRadius:3}]
+    );
+    return()=>{if(volInst.current){volInst.current.destroy();volInst.current=null;}};
+  },[tab,volData.length]);
+
+  useEffect(()=>{
+    if(tab!=="overview"||!frqChart.current||!freqData.length)return;
+    makeChart(frqChart,frqInst,"bar",
+      freqData.map(([wk])=>wk.slice(5)),
+      [{label:"Sessions",data:freqData.map(([,c])=>c),backgroundColor:freqData.map(([,c])=>c>=4?"rgba(212,255,0,.55)":c>=2?"rgba(212,255,0,.25)":"rgba(212,255,0,.1)"),borderColor:"#d4ff00",borderWidth:1,borderRadius:3}],
+      {scales:{...CHART_OPTS.scales,y:{...CHART_OPTS.scales.y,min:0,max:7,ticks:{...CHART_OPTS.scales.y.ticks,stepSize:1}}}}
+    );
+    return()=>{if(frqInst.current){frqInst.current.destroy();frqInst.current=null;}};
+  },[tab,freqData.length]);
+
+  return(
+    <div style={appWrap}>
+      <div style={{...hdr,paddingTop:"max(13px,calc(13px + env(safe-area-inset-top)))"}}>
+        <button style={backBtn} onClick={onBack}>‹ BACK</button>
+        <div style={{fontSize:14,fontWeight:"bold",letterSpacing:"0.15em",flex:1}}>PROGRESS</div>
+      </div>
+
+      <div style={{display:"flex",borderBottom:`1px solid ${C.b1}`,flexShrink:0}}>
+        {[["exercises","EXERCISES"],["volume","VOLUME"],["overview","OVERVIEW"]].map(([t,l])=>(
+          <button key={t} onClick={()=>setTab(t)} style={{flex:1,padding:"10px 2px",background:"none",border:"none",borderBottom:`2px solid ${tab===t?C.acc:"transparent"}`,color:tab===t?C.acc:C.fa,fontFamily:"inherit",fontSize:9,letterSpacing:"0.2em",cursor:"pointer",minHeight:40,transition:"color .15s,border-color .15s"}}>{l}</button>
+        ))}
+      </div>
+
+      <div className="scroll" style={{flex:1,padding:"12px 12px"}}>
+
+        {/* ── EXERCISES ───────────────────────────────────────────────────── */}
+        {tab==="exercises"&&(allExNames.length===0
+          ?<Empty text="LOG WORKOUTS TO SEE PROGRESS"/>
+          :<>
+            <div style={{marginBottom:12}}>
+              <div style={{...sectionLbl,marginBottom:6}}>SELECT EXERCISE</div>
+              <select value={selEx} onChange={e=>setSelEx(e.target.value)} style={{width:"100%",background:C.s1,border:`1px solid ${C.b2}`,borderRadius:6,color:C.tx,padding:"10px 12px",fontFamily:"inherit",fontSize:13,outline:"none"}}>
+                {allExNames.map(n=><option key={n} value={n}>{n}</option>)}
+              </select>
+            </div>
+
+            {prs[selEx]&&(
+              <div style={{display:"flex",gap:8,marginBottom:12}}>
+                <StatBox label="Personal Record" value={`${prs[selEx].weight} lbs`} accent/>
+                <StatBox label="Date Set" value={prs[selEx].date.slice(5)} sub={prs[selEx].date.slice(0,4)}/>
+              </div>
+            )}
+
+            {exHistory.length<2
+              ?<Empty text="LOG 2+ SESSIONS TO SEE TREND"/>
+              :<div style={{...card,padding:"12px 8px 8px",marginBottom:12}}>
+                <div style={{...sectionLbl,marginBottom:8,paddingLeft:4}}>MAX WEIGHT OVER TIME</div>
+                <div style={{height:180}}><canvas ref={exChart}/></div>
+              </div>
+            }
+
+            {exHistory.length>0&&<>
+              <div style={{...sectionLbl,marginBottom:8}}>SESSION LOG</div>
+              {exHistory.slice().reverse().slice(0,8).map((d,i)=>(
+                <div key={i} style={{display:"flex",alignItems:"center",gap:10,padding:"9px 0",borderBottom:`1px solid ${C.b1}`}}>
+                  <span style={{fontSize:10,color:C.di,minWidth:42}}>{d.date.slice(5)}</span>
+                  <span style={{flex:1,fontSize:13,fontWeight:"bold"}}>{d.maxW} lbs</span>
+                  <span style={{fontSize:10,color:C.di}}>{Math.round(d.avgR)} reps avg</span>
+                  <span style={{fontSize:10,color:C.fa}}>{Math.round(d.vol)} vol</span>
+                </div>
+              ))}
+            </>}
+          </>
+        )}
+
+        {/* ── VOLUME ──────────────────────────────────────────────────────── */}
+        {tab==="volume"&&(volData.length===0
+          ?<Empty text="LOG WORKOUTS TO SEE VOLUME"/>
+          :<>
+            <div style={{display:"flex",gap:8,marginBottom:12}}>
+              <StatBox label="Sessions" value={allWorkouts.length}/>
+              <StatBox label="Total Volume" value={totalVol>999999?`${(totalVol/1000000).toFixed(1)}M`:`${Math.round(totalVol/1000)}k`} sub="lbs lifted" accent/>
+            </div>
+            <div style={{...card,padding:"12px 8px 8px",marginBottom:12}}>
+              <div style={{...sectionLbl,marginBottom:8,paddingLeft:4}}>VOLUME PER SESSION (LBS LIFTED)</div>
+              <div style={{height:190}}><canvas ref={volChart}/></div>
+            </div>
+            <div style={{...sectionLbl,marginBottom:8}}>RECENT SESSIONS</div>
+            {volData.slice().reverse().slice(0,8).map((d,i)=>(
+              <div key={i} style={{display:"flex",alignItems:"center",gap:10,padding:"9px 0",borderBottom:`1px solid ${C.b1}`}}>
+                <span style={{fontSize:10,color:C.di,minWidth:42}}>{d.date.slice(5)}</span>
+                <span style={{flex:1,fontSize:12}}>{d.label}</span>
+                <span style={{fontSize:13,fontWeight:"bold",color:C.acc}}>{d.vol.toLocaleString()} lbs</span>
+              </div>
+            ))}
+          </>
+        )}
+
+        {/* ── OVERVIEW ────────────────────────────────────────────────────── */}
+        {tab==="overview"&&(
+          <>
+            <div style={{display:"flex",gap:8,marginBottom:12}}>
+              <StatBox label="Total Workouts" value={allWorkouts.length} accent/>
+              <StatBox label="Week Streak" value={streak} sub={streak===1?"week in a row":streak>1?"weeks in a row":"get started!"}/>
+            </div>
+
+            {freqData.length>1&&(
+              <div style={{...card,padding:"12px 8px 8px",marginBottom:12}}>
+                <div style={{...sectionLbl,marginBottom:8,paddingLeft:4}}>SESSIONS PER WEEK</div>
+                <div style={{height:150}}><canvas ref={frqChart}/></div>
+              </div>
+            )}
+
+            {Object.keys(prs).length>0&&<>
+              <div style={{...sectionLbl,marginBottom:8}}>ALL PERSONAL RECORDS</div>
+              {Object.entries(prs).sort(([,a],[,b])=>b.weight-a.weight).map(([name,pr])=>(
+                <div key={name} style={{display:"flex",alignItems:"center",gap:10,padding:"9px 0",borderBottom:`1px solid ${C.b1}`}}>
+                  <div style={{flex:1}}>
+                    <div style={{fontSize:12}}>{name}</div>
+                    <div style={{fontSize:9,color:C.di,marginTop:2}}>{pr.date}</div>
+                  </div>
+                  <div style={{fontSize:15,fontWeight:"bold",color:C.acc}}>{pr.weight} lbs</div>
+                </div>
+              ))}
+            </>}
+
+            {Object.keys(prs).length===0&&allWorkouts.length===0&&<Empty text="LOG WORKOUTS TO SEE YOUR STATS"/>}
+          </>
+        )}
+
+        <div style={{height:"env(safe-area-inset-bottom,12px)"}}/>
+      </div>
+    </div>
+  );
+}
+
+// ─── App ──────────────────────────────────────────────────────────────────────
+function App(){
+  const [authReady,setAuthReady]=useState(false);
+  const [user,setUser]=useState(null);
+  const [profile,setProfile]=useState(loadProfile);
+  const [view,setView]=useState("home");
+  const [selectedDay,setSelectedDay]=useState(null);
+  const [logData,setLogData]=useState({});
+  const [saved,setSaved]=useState(false);
+  const [saving,setSaving]=useState(false);
+  const [saveErr,setSaveErr]=useState("");
+  const [allWorkouts,setAllWorkouts]=useState([]);
+  const [offline,setOffline]=useState(false);
+
+  // ── Auth state ───────────────────────────────────────────────────────────────
+  useEffect(()=>{
+    sb.auth.getSession().then(({data:{session}})=>{
+      const u=session?.user||null;
+      setUser(u);
+      // Load profile from user metadata if localStorage is empty
+      if(u&&!loadProfile()){
+        const remote=u.user_metadata?.profile;
+        if(remote){saveProfile(remote);setProfile(remote);}
+      }
+      setAuthReady(true);
+    });
+    const{data:{subscription}}=sb.auth.onAuthStateChange((_,session)=>{
+      const u=session?.user||null;
+      setUser(u);
+      if(!u){setProfile(null);localStorage.removeItem("wl_profile");}
+    });
+    return()=>subscription.unsubscribe();
+  },[]);
+
+  const schedule=profile?buildSchedule(profile):{};
+
+  async function fetchWorkouts(){
+    try{
+      const rows=await dbLoad();
+      setAllWorkouts(rows);localCache.save(rows);setOffline(false);
+    }catch{
+      setAllWorkouts(localCache.load());setOffline(true);
+    }
+  }
+  useEffect(()=>{if(user&&profile)fetchWorkouts();},[user,profile]);
+
+  async function handleProfileComplete(p){
+    saveProfile(p);
+    setProfile(p);
+    setView("home");
+    // Sync profile to Supabase so it loads on other devices
+    try{await saveProfileRemote(p);}catch{}
+  }
+
+  function openDay(day){
+    if(!schedule[day]?.exercises.length)return;
+    setSelectedDay(day);setLogData(initLog(schedule,day));
+    setSaved(false);setSaveErr("");setView("log");
+  }
+  async function saveWorkout(){
+    setSaving(true);setSaveErr("");
+    const w={date:dateStr(),day:selectedDay,session_name:schedule[selectedDay].name,
+      exercises:schedule[selectedDay].exercises.map(ex=>({name:ex.name,type:ex.type,sets:logData[ex.name]}))};
+    try{await dbSave(w);setSaved(true);await fetchWorkouts();}
+    catch{setSaveErr("Couldn't save — check your connection.");}
+    finally{setSaving(false);}
+  }
+  async function handleSignOut(){
+    await authSignOut();
+    localStorage.removeItem("wl_profile");
+    setProfile(null);setUser(null);setView("home");setAllWorkouts([]);
+  }
+  function handleResetProfile(){
+    localStorage.removeItem("wl_profile");
+    setProfile(null);setView("home");
+  }
+
+  if(!authReady) return(
+    <div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100dvh",background:C.bg}}>
+      <div style={{width:24,height:24,border:`2px solid ${C.b2}`,borderTop:`2px solid ${C.acc}`,borderRadius:"50%",animation:"spin .8s linear infinite"}}/>
+    </div>
+  );
+  if(!user) return <AuthView/>;
+  if(!profile) return <Onboarding onComplete={handleProfileComplete}/>;
+  if(view==="log") return <LogView day={selectedDay} schedule={schedule} logData={logData} allWorkouts={allWorkouts} profile={profile} saved={saved} saving={saving} saveErr={saveErr} onUpdate={setLogData} onSave={saveWorkout} onBack={()=>setView("home")}/>;
+  if(view==="history") return <HistoryView workouts={allWorkouts} onBack={()=>setView("home")}/>;
+  if(view==="progress") return <ProgressView allWorkouts={allWorkouts} onBack={()=>setView("home")}/>;
+  if(view==="settings") return <SettingsView profile={profile} user={user} onBack={()=>setView("home")} onSignOut={handleSignOut} onResetProfile={handleResetProfile}/>;
+  return <HomeView schedule={schedule} allWorkouts={allWorkouts} profile={profile} onDay={openDay} onHistory={()=>setView("history")} onProgress={()=>setView("progress")} onSettings={()=>setView("settings")} offline={offline}/>;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
